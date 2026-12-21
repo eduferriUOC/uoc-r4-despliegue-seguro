@@ -1,0 +1,6 @@
+app
+*.exe
+*.log
+.env
+*.pem
+id_ed25519*

@@ -1,0 +1,211 @@
+name: DevSecOps CI/CD
+
+on:
+  push:
+    branches: [staging, main]
+  pull_request:
+    branches: [staging, main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build static Linux binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: go build -trimpath -ldflags="-s -w" -o app .
+
+      - name: Upload compiled binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-app-binary
+          path: app
+          retention-days: 7
+
+  security:
+    name: Security Scans (SAST, SCA, Secrets)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: Install gosec and govulncheck
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run gosec (SAST)
+        run: gosec ./...
+
+      - name: Run govulncheck (SCA)
+        run: govulncheck ./...
+
+      - name: Run Gitleaks (Secret Scanning)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: [build-and-test, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Download binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: go-app-binary
+
+      - name: Configure SSH client
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload and restart service (with healthcheck rollback)
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_DIR: /opt/go-app/staging
+          SERVICE_NAME: go-app-staging
+          APP_PORT: "8081"
+        run: |
+          PORT="${SSH_PORT:-22}"
+          chmod +x app
+          scp -i ~/.ssh/id_ed25519 -P "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            app "${SSH_USER}@${SSH_HOST}:${DEPLOY_DIR}/app.new"
+
+          ssh -i ~/.ssh/id_ed25519 -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${SSH_USER}@${SSH_HOST}" \
+            "DEPLOY_DIR='$DEPLOY_DIR' SERVICE_NAME='$SERVICE_NAME' APP_PORT='$APP_PORT' bash -s" <<'EOF'
+          set -euo pipefail
+          chmod 750 "$DEPLOY_DIR/app.new"
+          if [ -f "$DEPLOY_DIR/app" ]; then
+            cp -p "$DEPLOY_DIR/app" "$DEPLOY_DIR/app.prev"
+          fi
+          mv "$DEPLOY_DIR/app.new" "$DEPLOY_DIR/app"
+          sudo /usr/bin/systemctl restart "$SERVICE_NAME"
+          for i in $(seq 1 10); do
+            if curl -sf "http://127.0.0.1:${APP_PORT}/health" >/dev/null; then
+              echo "Healthcheck OK en puerto ${APP_PORT}"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Healthcheck FALLIDO: restaurando app.prev"
+          if [ -f "$DEPLOY_DIR/app.prev" ]; then
+            cp -p "$DEPLOY_DIR/app.prev" "$DEPLOY_DIR/app"
+            sudo /usr/bin/systemctl restart "$SERVICE_NAME"
+          fi
+          exit 1
+          EOF
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+
+  deploy-production:
+    name: Deploy to Production
+    needs: [build-and-test, security]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Download binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: go-app-binary
+
+      - name: Configure SSH client
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Upload and restart service (with healthcheck rollback)
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_DIR: /opt/go-app/prod
+          SERVICE_NAME: go-app-prod
+          APP_PORT: "8080"
+        run: |
+          PORT="${SSH_PORT:-22}"
+          chmod +x app
+          scp -i ~/.ssh/id_ed25519 -P "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            app "${SSH_USER}@${SSH_HOST}:${DEPLOY_DIR}/app.new"
+
+          ssh -i ~/.ssh/id_ed25519 -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "${SSH_USER}@${SSH_HOST}" \
+            "DEPLOY_DIR='$DEPLOY_DIR' SERVICE_NAME='$SERVICE_NAME' APP_PORT='$APP_PORT' bash -s" <<'EOF'
+          set -euo pipefail
+          chmod 750 "$DEPLOY_DIR/app.new"
+          if [ -f "$DEPLOY_DIR/app" ]; then
+            cp -p "$DEPLOY_DIR/app" "$DEPLOY_DIR/app.prev"
+          fi
+          mv "$DEPLOY_DIR/app.new" "$DEPLOY_DIR/app"
+          sudo /usr/bin/systemctl restart "$SERVICE_NAME"
+          for i in $(seq 1 10); do
+            if curl -sf "http://127.0.0.1:${APP_PORT}/health" >/dev/null; then
+              echo "Healthcheck OK en puerto ${APP_PORT}"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Healthcheck FALLIDO: restaurando app.prev"
+          if [ -f "$DEPLOY_DIR/app.prev" ]; then
+            cp -p "$DEPLOY_DIR/app.prev" "$DEPLOY_DIR/app"
+            sudo /usr/bin/systemctl restart "$SERVICE_NAME"
+          fi
+          exit 1
+          EOF
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/known_hosts
